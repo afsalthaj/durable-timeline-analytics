@@ -22,6 +22,7 @@ Durable timeline analytics on [Golem](https://learn.golem.cloud) — a durable a
 - `common-rust/timeline-dsl/` — parser for the timeline DSL
 - `common-rust/timeline-client/` — native client: renders arguments for and decodes results from `golem agent invoke`
 - `services/` — standalone binaries reusable for cloud deployments (event-generator, kafka-producer, kafka-consumer-feeder, dashboard)
+- `common-rust/timeline-backend/` — `TIMELINE_BACKEND=golem|temporal`. Golem calls the agents. Temporal runs the same `SessionGraph` as workflows (`TEMPORAL_ADDRESS=local` in-process, or a server plus `timeline-temporal-worker`).
 - `test/integration-harness/` — integration tests that invoke Golem agents via the CLI
 
 ## Key conventions

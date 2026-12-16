@@ -16,13 +16,13 @@ use tower_http::cors::CorsLayer;
 use common_lib::{AgentName, StatePoint};
 use feeder::FeederManager;
 use registry::{MetricRegistry, RegisterMetricRequest, RegisteredMetric};
-use timeline_client::{ClientError, GolemCli, TimelineClient};
+use timeline_backend::{BackendError, TimelineRuntime};
 
 #[derive(Clone)]
 struct AppState {
     registry: MetricRegistry,
     feeder: FeederManager,
-    client: TimelineClient,
+    runtime: TimelineRuntime,
 }
 
 /// The Golem application directory: `$GOLEM_APP_DIR`, or the workspace root.
@@ -45,8 +45,8 @@ struct ApiError {
     message: String,
 }
 
-impl From<ClientError> for ApiError {
-    fn from(e: ClientError) -> Self {
+impl From<BackendError> for ApiError {
+    fn from(e: BackendError) -> Self {
         ApiError {
             status: StatusCode::BAD_GATEWAY,
             message: e.to_string(),
@@ -87,7 +87,7 @@ struct PointQuery {
 
 /// Runs a blocking client call off the async runtime.
 async fn blocking<T: Send + 'static>(
-    call: impl FnOnce() -> Result<T, ClientError> + Send + 'static,
+    call: impl FnOnce() -> Result<T, BackendError> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(call)
         .await
@@ -106,8 +106,8 @@ async fn aggregation(
     State(state): State<AppState>,
     Path(agent): Path<AgentName>,
 ) -> Result<Json<common_lib::AggregationResult>, ApiError> {
-    let client = state.client;
-    blocking(move || client.get_aggregation_result(&agent))
+    let runtime = state.runtime;
+    blocking(move || runtime.aggregation(&agent))
         .await
         .map(Json)
 }
@@ -116,8 +116,8 @@ async fn leaf_result(
     State(state): State<AppState>,
     Path(query): Path<PointQuery>,
 ) -> Result<Json<TimelineResult>, ApiError> {
-    let client = state.client;
-    blocking(move || client.get_leaf_result(&query.agent, query.t1))
+    let runtime = state.runtime;
+    blocking(move || runtime.leaf_at(&query.agent, query.t1))
         .await
         .map(|point| Json(point.into()))
 }
@@ -126,8 +126,8 @@ async fn derived_result(
     State(state): State<AppState>,
     Path(query): Path<PointQuery>,
 ) -> Result<Json<TimelineResult>, ApiError> {
-    let client = state.client;
-    blocking(move || client.get_derived_result(&query.agent, query.t1))
+    let runtime = state.runtime;
+    blocking(move || runtime.derived_at(&query.agent, query.t1))
         .await
         .map(|point| Json(point.into()))
 }
@@ -153,35 +153,38 @@ async fn list_metrics(
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let kafka_broker =
         std::env::var("KAFKA_BROKER").unwrap_or_else(|_| "localhost:9092".to_string());
     let kafka_topic =
         std::env::var("KAFKA_TOPIC").unwrap_or_else(|_| "timeline-events".to_string());
 
-    let client = TimelineClient::new(GolemCli::new(golem_app_dir()));
-    let state = AppState {
-        registry: MetricRegistry::new(),
-        feeder: FeederManager::new(kafka_broker, kafka_topic, client.clone()),
-        client,
-    };
+    let runtime = TimelineRuntime::from_env(golem_app_dir())?;
+    println!("timeline backend: {}", runtime.kind());
+    let server = tokio::runtime::Runtime::new()?;
+    server.block_on(async move {
+        let state = AppState {
+            registry: MetricRegistry::new(),
+            feeder: FeederManager::new(kafka_broker, kafka_topic, runtime.clone()),
+            runtime,
+        };
 
-    let app = axum::Router::new()
-        .route("/", get(index))
-        .route("/api/aggregation/{agent}", get(aggregation))
-        .route("/api/leaf/{agent}/{t1}", get(leaf_result))
-        .route("/api/derived/{agent}/{t1}", get(derived_result))
-        .route("/api/metrics", post(register_metric))
-        .route("/api/metrics", get(list_metrics))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+        let app = axum::Router::new()
+            .route("/", get(index))
+            .route("/api/aggregation/{agent}", get(aggregation))
+            .route("/api/leaf/{agent}/{t1}", get(leaf_result))
+            .route("/api/derived/{agent}/{t1}", get(derived_result))
+            .route("/api/metrics", post(register_metric))
+            .route("/api/metrics", get(list_metrics))
+            .layer(CorsLayer::permissive())
+            .with_state(state);
 
-    let requested = requested_dashboard_port()?;
-    let (listener, port) = bind_dashboard(requested).await?;
-    println!("Dashboard running at http://localhost:{port}");
-    axum::serve(listener, app).await?;
-    Ok(())
+        let requested = requested_dashboard_port()?;
+        let (listener, port) = bind_dashboard(requested).await?;
+        println!("Dashboard running at http://localhost:{port}");
+        axum::serve(listener, app).await?;
+        Ok(())
+    })
 }
 
 struct RequestedPort {
