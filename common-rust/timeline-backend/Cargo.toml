@@ -1,0 +1,18 @@
+[package]
+name = "timeline-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Configurable timeline runtime: Golem agents or Temporal workflows"
+
+[dependencies]
+common-lib = { path = "../common-lib" }
+timeline-client = { path = "../timeline-client" }
+timeline_core = { path = "../../components-rust/timeline-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures = "0.3"
+temporalio-client = "1.4"
+temporalio-macros = "1.4"
+temporalio-sdk = "1.4"
+temporalio-workflow = "1.4"
