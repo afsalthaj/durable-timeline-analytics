@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common_lib::{AgentName, AggregationConfig, Event, EventColumnName, SessionId, TimeLineOp};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::{ClientConfig, Message};
-use timeline_client::TimelineClient;
+use timeline_backend::TimelineRuntime;
 
 use crate::registry::{AgentSuffix, MetricName, Registration};
 
@@ -19,7 +19,7 @@ use crate::registry::{AgentSuffix, MetricName, Registration};
 pub struct FeederManager {
     kafka_broker: String,
     kafka_topic: String,
-    client: TimelineClient,
+    runtime: TimelineRuntime,
     active_metrics: Arc<Mutex<HashSet<MetricName>>>,
 }
 
@@ -35,11 +35,11 @@ struct MetricFeed {
 }
 
 impl FeederManager {
-    pub fn new(kafka_broker: String, kafka_topic: String, client: TimelineClient) -> Self {
+    pub fn new(kafka_broker: String, kafka_topic: String, runtime: TimelineRuntime) -> Self {
         Self {
             kafka_broker,
             kafka_topic,
-            client,
+            runtime,
             active_metrics: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -132,10 +132,9 @@ impl FeederManager {
                 }
             }
 
-            for leaf in leaves_for(&feed.metric, &feed.routes, &session, &event) {
-                if let Err(e) = self.add_event(&leaf, &event).await {
-                    eprintln!("[feeder:{}] failed to send to {leaf}: {e}", feed.metric.0);
-                }
+            let leaves = leaves_for(&feed.metric, &feed.routes, &session, &event);
+            if let Err(e) = self.ingest(feed, &session, &leaves, &event).await {
+                eprintln!("[feeder:{}] failed to ingest: {e}", feed.metric.0);
             }
 
             event_count += 1;
@@ -146,14 +145,14 @@ impl FeederManager {
     }
 
     async fn initialize(&self, feed: &MetricFeed, session: &SessionId) -> Result<(), String> {
-        let client = self.client.clone();
+        let runtime = self.runtime.clone();
         let session = session.clone();
         let timeline = feed.timeline.clone();
         let aggregation = feed.aggregation.clone();
         let metric = common_lib::MetricName::new(feed.metric.0.clone());
         tokio::task::spawn_blocking(move || {
-            client
-                .initialize_timeline(&session, &metric, &timeline, aggregation.as_ref())
+            runtime
+                .initialize(&session, &metric, &timeline, aggregation.as_ref())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
@@ -161,12 +160,22 @@ impl FeederManager {
         .map_err(|e| e.to_string())?
     }
 
-    async fn add_event(&self, leaf: &AgentName, event: &Event) -> Result<(), String> {
-        let client = self.client.clone();
-        let leaf = leaf.clone();
+    async fn ingest(
+        &self,
+        feed: &MetricFeed,
+        session: &SessionId,
+        leaves: &[AgentName],
+        event: &Event,
+    ) -> Result<(), String> {
+        let runtime = self.runtime.clone();
+        let session = session.clone();
+        let metric = common_lib::MetricName::new(feed.metric.0.clone());
+        let leaves = leaves.to_vec();
         let event = event.clone();
         tokio::task::spawn_blocking(move || {
-            client.add_event(&leaf, &event).map_err(|e| e.to_string())
+            runtime
+                .ingest(&session, &metric, &leaves, &event)
+                .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?

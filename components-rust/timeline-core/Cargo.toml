@@ -4,9 +4,10 @@ version = "0.0.1"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [dependencies]
 common-lib = { path = "../../common-rust/common-lib", features = ["golem"] }
 golem-rust = { workspace = true }
+serde = { workspace = true }

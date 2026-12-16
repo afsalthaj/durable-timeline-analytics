@@ -125,11 +125,21 @@ Agent names: `{session}-{metric}-{operation}-{n}`. Aggregators: `aggregator-{met
 ## In production
 
 ```
-players / cards / devices  →  Kafka / Pulsar  →  feeder  →  Golem
+players / cards / devices  →  Kafka / Pulsar  →  feeder  →  Golem or Temporal
                                                          leaf → derived → root → aggregator
 ```
 
 The feeder is a normal consumer. On each event it initializes the session (idempotent) and fans the event out to the leaves that read its columns. The WASM component is deployed once; a new metric is a registry entry, not a new binary.
+
+The same graph runs on either durable backend. Set `TIMELINE_BACKEND` for the dashboard:
+
+| `TIMELINE_BACKEND` | What runs the graph |
+|---|---|
+| `golem` (default) | Golem agents, one worker per node |
+| `temporal` with `TEMPORAL_ADDRESS=local` | Temporal workflows hosted in this process |
+| `temporal` with `TEMPORAL_ADDRESS=host:7233` | A Temporal server. Also run `timeline-temporal-worker` on `TEMPORAL_TASK_QUEUE` (default `timeline`) |
+
+`TEMPORAL_NAMESPACE` defaults to `default`.
 
 ## Learn more
 

@@ -13,7 +13,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 rdkafka = { version = "0.36", features = ["cmake-build"] }
 common-lib = { path = "../../common-rust/common-lib" }
 timeline-dsl = { path = "../../common-rust/timeline-dsl" }
-timeline-client = { path = "../../common-rust/timeline-client" }
+timeline-backend = { path = "../../common-rust/timeline-backend" }
 
 [[bin]]
 name = "dashboard"

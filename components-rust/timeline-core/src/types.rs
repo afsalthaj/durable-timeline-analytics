@@ -6,6 +6,7 @@ use common_lib::{
     MetricName,
 };
 use golem_rust::Schema;
+use serde::{Deserialize, Serialize};
 
 /// Which leaf computation an event processor performs.
 #[derive(Clone, Debug, PartialEq, Schema)]
@@ -52,7 +53,7 @@ pub struct AggregationTarget {
 }
 
 /// One session's contribution to an aggregate, as a function of time.
-#[derive(Clone, Copy, Debug, PartialEq, Schema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Schema)]
 pub enum SessionValue {
     /// Holds at `value`.
     Fixed { value: f64 },
@@ -71,7 +72,7 @@ impl SessionValue {
 }
 
 /// A root node's report of its session's current value to an aggregator.
-#[derive(Clone, Debug, PartialEq, Schema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Schema)]
 pub struct SessionReport {
     /// The reporting root agent; identifies the session within the aggregator.
     pub session: AgentName,
