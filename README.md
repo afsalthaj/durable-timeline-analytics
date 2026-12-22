@@ -10,7 +10,7 @@ Streaming engines are built for window aggregates: counts, sums, profiles. Flink
 
 **Finance.** Has this card ever been used present, was there *no* successful PIN in the last 60 seconds, and is the merchant *currently* in a new country — and **for how long** has that been true?
 
-Those are **states of affairs**, not hop windows. This project compiles that sentence into a live computation graph. Each clause is its own durable worker. Events push changes up the tree. A query at time *t* is a local lookup — no replay.
+Those are **states of affairs**, not hop windows. This project compiles that sentence into a live computation graph. On the default Golem backend, each clause is its own durable worker. Events push changes up the tree. A query at time *t* is a local lookup — no replay.
 
 Paper: [TimeLine Analytics (CIDR 2023)](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf). [Slides](https://github.com/afsalthaj/golem-timeline-presentation/blob/main/presentation_last.pdf). Runtime: [Golem](https://learn.golem.cloud) 1.6.
 
@@ -45,6 +45,20 @@ cargo make test          # integration (local Golem + Kafka)
 | Always-on executors | Idle sessions **suspend to storage**. Memory is for events in flight, not every open session |
 
 It sits next to Kafka / Pulsar and your existing engine. It does not replace window aggregates. It computes the temporal conditions those aggregates cannot express cleanly.
+
+## Unique selling point
+
+The product is the **timeline language** and the **live graph** it compiles into. Golem and Temporal are runtimes for that graph.
+
+Write a temporal condition. Get a live, inspectable, point-in-time answer per session, and a group aggregate across sessions, without turning that condition into a custom stream job.
+
+- **The metric is the sentence.** A new CIRR or fraud rule is a DSL string, not a new Flink job or a new binary.
+- **Every clause stays queryable.** “Why is CIRR 3 seconds at t=250?” is answered by reading each node: play has existed, the seek window has expired, state is `buffer`, duration is climbing.
+- **Duration includes right now.** If buffering started at 200 and you query at 250, the answer is 50 and still rising. A later query at 300 includes the extra 50 without a new event.
+- **A read is a lookup of already-computed state** on the Golem path. Events push changes up the tree. A point-in-time query on a node reads that node.
+- **Idle sessions cost storage.** A playback with no events in flight does not need to occupy a worker. Memory is for the path an event is touching.
+
+That is the composition of history, recency, current state, and duration, with every clause left inspectable. Golem and Temporal both remember that state; they are the runtimes underneath the graph.
 
 ## Write a metric
 
@@ -141,8 +155,38 @@ The same graph runs on either durable backend. Set `TIMELINE_BACKEND` for the da
 
 `TEMPORAL_NAMESPACE` defaults to `default`.
 
+The math is the same on both backends. What changes is where the graph lives.
+
+**Golem** keeps one durable agent per clause. The feeder calls `add_event` on each matching leaf. The leaf RPCs its parent, the cascade continues to the root, and the root RPCs the aggregator. A query hits that one agent.
+
+```mermaid
+flowchart TD
+    kafka["Kafka event for sess-42"] --> feeder["Dashboard feeder"]
+    feeder --> init["TimelineDriver sess-42<br/>spawns one agent per tree node"]
+    init --> leaf["add_event on each matching leaf<br/>sess-42-cirr-has-existed-4"]
+    leaf --> push["Leaf RPC to parent<br/>on_child_state_changed"]
+    push --> root["Cascade continues node by node<br/>until duration-where-1"]
+    root --> agg["Root RPC to aggregator agent<br/>aggregator-cirr-cdn-akamai"]
+    dash["Dashboard"] --> query["get_leaf_result / get_derived_result<br/>on that one agent"]
+```
+
+**Temporal** keeps one workflow per session and metric, `session:{session}:{metric}`. The feeder sends one `ingest` update. The worker rebuilds the graph from the recorded events and walks the tree in process. The client then updates a separate aggregator workflow. A query replays that session history, then looks up time *t*.
+
+```mermaid
+flowchart TD
+    kafka["Kafka event<br/>key = playback session id"] --> feeder["Dashboard feeder"]
+    feeder --> start["Start workflow<br/>session:sess-42:cirr"]
+    start --> ingest["Workflow update: ingest<br/>leaves + event"]
+    ingest --> replay["Worker replays SessionGraph<br/>leaf → parent → root"]
+    replay --> agg["Client updates aggregator workflow<br/>aggregator-cirr-cdn-akamai"]
+    dash["Dashboard"] --> q1["Query session workflow<br/>leaf_at / derived_at at time t"]
+    dash --> q2["Query aggregator workflow<br/>result / result_at"]
+```
+
+The longer walkthrough, including what the session workflow stores and how a read differs, is in [docs/design.md](docs/design.md#backends-golem-and-temporal).
+
 ## Learn more
 
-- **[docs/](docs/README.md)** — CIRR walkthrough, architecture, production, scale, compute reuse
+- **[docs/](docs/README.md)** — CIRR walkthrough, architecture, Golem and Temporal backends, production, scale, compute reuse
 - [Open work](ISSUES.md)
 - [TimeLine Analytics paper](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf)

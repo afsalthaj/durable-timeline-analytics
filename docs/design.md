@@ -231,11 +231,12 @@ Press `Ctrl+C` to stop the dashboard. The demo script automatically stops Golem 
 ## Overview
 
 This project merges the TimeLine DSL — a composable language for temporal analytics over event
-streams — with Golem's runtime. Each node in a timeline expression maps to a durable Golem agent
-(worker). The architecture is **fully push-based**: leaf nodes ingest events and push state changes
-upward through the agent tree. Derived nodes recompute incrementally on each notification and
-cascade changes to their parents. Point-in-time queries are local lookups on precomputed state —
-no cascading RPC at query time.
+streams — with a durable runtime. The default runtime is Golem: each node in a timeline expression
+maps to a durable Golem agent (worker). The same `SessionGraph` can also run on Temporal, as one
+workflow per session and metric. On Golem the architecture is **fully push-based**: leaf nodes
+ingest events and push state changes upward through the agent tree. Derived nodes recompute
+incrementally on each notification and cascade changes to their parents. Point-in-time queries are
+local lookups on precomputed state — no cascading RPC at query time.
 
 ### Architecture
 
@@ -282,6 +283,123 @@ no cascading RPC at query time.
 6. **Query** — `get_leaf_result(t)` or `get_derived_result(t)` performs a local point lookup on the
    precomputed `StateDynamicsTimeLine`. No RPC cascade is needed.
 
+### Backends: Golem and Temporal
+
+The unique selling point is the timeline language and the live graph it compiles into. Golem and
+Temporal are runtimes for that graph. `LeafState`, `DerivedState`, and `SessionAggregates` compute
+the same timelines on both backends. What changes is where the graph lives and how an event moves
+through it.
+
+Set `TIMELINE_BACKEND=golem` (the default) or `TIMELINE_BACKEND=temporal`. Temporal uses
+`TEMPORAL_ADDRESS=local` for an in-process host, or a Temporal frontend plus
+`timeline-temporal-worker` on `TEMPORAL_TASK_QUEUE`.
+
+#### Golem: one agent per clause
+
+A CIRR timeline for `sess-42` is a small graph of durable WASM agents: driver `sess-42`,
+`sess-42-cirr-duration-where-1`, `sess-42-cirr-and-2`, leaves such as
+`sess-42-cirr-has-existed-4`, and later `aggregator-cirr-cdn-akamai`. Each agent keeps its own
+computed state. A point-in-time read hits that one agent and returns the value it already stored.
+
+```mermaid
+flowchart TD
+    kafka["Kafka event for sess-42"] --> feeder["Dashboard feeder"]
+    feeder --> init["TimelineDriver sess-42<br/>spawns one agent per tree node"]
+    init --> leaf["add_event on each matching leaf<br/>sess-42-cirr-has-existed-4"]
+    leaf --> push["Leaf RPC to parent<br/>on_child_state_changed"]
+    push --> root["Cascade continues node by node<br/>until duration-where-1"]
+    root --> agg["Root RPC to aggregator agent<br/>aggregator-cirr-cdn-akamai"]
+    dash["Dashboard"] --> query["get_leaf_result / get_derived_result<br/>on that one agent"]
+```
+
+1. `TimelineDriver("sess-42").initialize_timeline(cirr, …)` creates and wires the agents.
+2. `EventProcessor("sess-42-cirr-has-existed-4").add_event(event)` updates that leaf.
+3. If the leaf state changed, the leaf RPCs its parent with `on_child_state_changed`.
+4. Each parent recomputes and RPCs further up.
+5. The root, once it has a value and a group, RPCs the aggregator itself.
+6. `get_derived_result(250)` on `sess-42-cirr-duration-where-1` is a local lookup on that agent’s
+   stored duration segments.
+
+Golem stores the **result**. After an event, each leaf and derived agent has an updated state
+timeline. Recovery restores that agent’s state. An idle session stays in storage until the next
+event wakes the path that event touches.
+
+#### Temporal: one workflow per session and metric
+
+On Temporal, one playback session plus one metric is one long-running workflow. The workflow ID is
+`session:{session}:{metric}`. That workflow stores the metric definition and the list of customer
+events. Each new event is a workflow **update**. Each dashboard read is a workflow **query**.
+
+The node names still exist (`sess-42-cirr-has-existed-4` and the rest), as keys inside
+`SessionGraph`. They are not separate running instances. The aggregator is a second workflow,
+`aggregator-cirr-cdn-akamai`, shared across sessions in that bucket.
+
+```mermaid
+flowchart TD
+    kafka["Kafka event<br/>key = playback session id<br/>payload = player event"] --> feeder["Dashboard feeder"]
+    feeder --> first{"First event for this<br/>session + metric?"}
+    first -->|yes| start["Start workflow<br/>id = session:sess-42:cirr"]
+    first -->|no| ingest
+    start --> ingest["Workflow update: ingest<br/>leaves + event"]
+
+    ingest --> history["Session workflow history<br/>input + recorded events"]
+    history --> replay["Worker replays SessionGraph<br/>leaf update → parent cascade → root"]
+    replay --> contrib{"Root has a value and<br/>a group-by bucket?"}
+    contrib -->|yes| agg["Client starts or updates<br/>aggregator workflow<br/>aggregator-cirr-cdn-akamai"]
+    contrib -->|no| wait["Workflow stays open"]
+    agg --> wait
+
+    dash["Dashboard"] --> q1["Query session workflow<br/>leaf_at / derived_at at time t"]
+    dash --> q2["Query aggregator workflow<br/>result / result_at"]
+    q1 --> replay
+    q2 --> fold["Aggregator folds its<br/>Report / Remove commands"]
+```
+
+Take playback `sess-42` and metric `cirr`.
+
+1. **The first customer event arrives.** The feeder sees session `sess-42` on the Kafka key. It
+   starts `TimelineSessionWorkflow` with ID `session:sess-42:cirr`. Start uses `UseExisting`, so a
+   second start of the same ID attaches to the running workflow. The workflow input is the session,
+   metric, timeline DSL, and optional aggregation config. Then `run` waits. The workflow stays open
+   for the life of the session.
+2. **The same event, and every later event, is an update.** The feeder picks the leaf nodes that
+   care about this event and calls the `ingest` update with `{ leaves, event }`. Temporal delivers
+   that update to a worker on `TEMPORAL_TASK_QUEUE`. The worker appends the event to the workflow’s
+   recorded list and rebuilds the in-memory graph by replaying every event from the start.
+3. **Inside that replay, the timeline is evaluated.** `SessionGraph` applies the event to the
+   matching leaves. Each leaf change is forwarded to its parent until the root has a new session
+   value. The whole tree for this session and metric lives inside this one workflow replay.
+4. **If the root can report, the client talks to an aggregator.** The update returns a
+   `SessionContribution` when the group-by column value (for example `cdn=akamai`) and the root
+   metric value are both known. The Temporal client then starts or updates
+   `aggregator-cirr-cdn-akamai` with `Report`. If the session later moves to another bucket, the
+   client first sends `Remove` to the old aggregator.
+5. **The dashboard reads with queries.** “What was CIRR at t=250?” is a query on
+   `session:sess-42:cirr`. The worker replays the same event list and looks up the node at that
+   time. “What is the akamai average?” is a query on the aggregator workflow, which folds its
+   recorded `Report` / `Remove` commands.
+6. **Durability is the history.** If the worker dies, Temporal replays the workflow from its stored
+   input and updates. The graph is rebuilt with the same `SessionGraph::replay` code. The current
+   `run` method waits on a `finished` flag that nothing sets yet, so session end is not modeled as
+   workflow completion.
+
+Temporal stores the **inputs**. The session workflow keeps the metric definition and the list of
+ingested events. The aggregator workflow keeps the list of `Report` / `Remove` commands.
+
+#### How the two backends differ
+
+| | Golem | Temporal |
+|---|---|---|
+| Runtime unit | One durable agent per tree node, plus a driver and an aggregator agent | One workflow per session and metric, plus one aggregator workflow per bucket |
+| What is stored | Each agent’s computed state timeline | Session input and recorded events; aggregator command list |
+| Event path | Feeder calls `add_event` on each matching leaf; parents are reached by RPC | Feeder sends one `ingest` update; the tree is walked in process during replay |
+| Aggregator hop | The root agent RPCs the aggregator | The client updates the aggregator workflow after the session update returns |
+| Point-in-time read | Local lookup on that one agent | Replay the session event list, then look up the node at time *t* |
+| Idle session | Suspended agent state in storage | Open workflow whose history is the event list |
+
+Golem pays for many small durable agents and RPC hops per event. Temporal pays for one workflow
+per session-metric, and each update or query currently replays the session’s event list. The
+language, the graph, and the answers are the same.
 
 ### How to understand the internal details
 
