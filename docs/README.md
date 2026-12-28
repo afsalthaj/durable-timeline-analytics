@@ -14,8 +14,8 @@ It is not the Golem platform guide. That lives in the generated section of
 ### In `design.md`
 
 1. **CIRR, visually** — how `has_existed` / `has_existed_within` / `latest` / `duration_where` combine
-2. **Architecture** — driver, leaves, derived nodes, aggregator; push vs query
+2. **Architecture** — Golem agent graph and Temporal session workflow; driver, leaves, derived nodes, aggregator; push vs query
 3. **Backends** — Golem agent graph vs Temporal session workflow; event flow and queries
-4. **Production** — Kafka/Pulsar feeder, one component / many metrics, agent naming
-5. **Scale** — agents per session, what is in memory, Kubernetes sketch
+4. **Production** — Kafka feeder, one component / many metrics, per-metric agent naming
+5. **Scale** — Golem agents per session and metric, what is in memory, Kubernetes sketch; Temporal workflow-per-session note
 6. **Compute reuse** — why `ParentRef` is singular today and how sharing would work
