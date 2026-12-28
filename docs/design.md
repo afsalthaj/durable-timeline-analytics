@@ -1,13 +1,13 @@
 # Design notes
 
-Long-form timeline design: CIRR, architecture, production, scale, compute reuse.
+Long-form timeline design: CIRR, architecture, Golem and Temporal backends, production, scale, compute reuse.
 Index: [docs/](README.md). Landing page: [README.md](../README.md).
 
 ---
 
 # Durable Timeline Analytics for Data Engineering
 
-Inspired by [TimeLine Analytics](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf) and its extensions — and backed by the agentic runtime [Golem](https://learn.golem.cloud), which is also a durable execution engine.
+Inspired by [TimeLine Analytics](https://www.cidrdb.org/cidr2023/papers/p22-milner.pdf) and its extensions. The default runtime is [Golem](https://learn.golem.cloud), a durable execution engine. The same `SessionGraph` can also run on Temporal.
 
 Watch the talk from Afsal at [LambdaConf 2024 (Estes Park, Colorado)](https://www.youtube.com/watch?v=9WjUBOfgriY), or see the [presentation slides](https://github.com/afsalthaj/golem-timeline-presentation/blob/main/presentation_last.pdf).
 
@@ -32,7 +32,9 @@ Watch the talk from Afsal at [LambdaConf 2024 (Estes Park, Colorado)](https://ww
 ## Timeline Query DSL
 
 A text-based DSL for expressing temporal analytics over event streams. Write a query, deploy it,
-and the system materializes a durable agent graph that processes events in real time.
+and the system materializes a live computation graph that processes events in real time.
+On Golem that graph is one durable agent per node. On Temporal it is one workflow per
+session and metric.
 
 ### CIRR — Connection Induced Rebuffering Ratio
 
@@ -167,13 +169,14 @@ cargo make demo
 This will:
 1. Start a local Golem server and Kafka broker
 2. Build and deploy the timeline WASM component
-3. Initialize 9 CIRR sessions across 3 CDNs (akamai, cloudfront, fastly)
-4. Feed realistic playback events (init → play → buffer → play) to each session
-5. Open a dashboard at **http://localhost:3000** (set `DASHBOARD_PORT` to use another port)
+3. Publish playback events for 9 sessions (`sess-0` … `sess-8`) across 3 CDNs (akamai, cloudfront, fastly)
+4. Open a dashboard at **http://localhost:3000** (set `DASHBOARD_PORT` to use another port)
+
+Deploy the `cirr` metric on the dashboard so the feeder initializes those sessions and routes events.
 
 ### Sub-computation results and their progress for debuggability
 
-The CIRR expression compiles into **8 Golem agents per session**. The **Computation Progress** tab in the dashboard lets you query every sub-computation's result and its progress at any point in time:
+The CIRR expression compiles into **8 nodes per session and metric**. Deploy the metric as `cirr`. On Golem each node is a durable agent named `{session}-cirr-{operation}-{n}`. On Temporal those same names are keys inside workflow `session:{session}:cirr`. The **Computation Progress** tab in the dashboard lets you query every sub-computation's result and its progress at any point in time:
 
 ```
 duration-where-1         ← root: cumulative seconds where CIRR is true
@@ -186,11 +189,13 @@ equal-to-7               ← is the current player state "buffer"?
 latest-event-to-state-8  ← LEAF: what is the latest playerStateChange value?
 ```
 
+For session `sess-0` those suffixes become `sess-0-cirr-duration-where-1`, `sess-0-cirr-has-existed-4`, and so on. The number is the node's pre-order position in the tree (root = 1).
+
 Once the demo is running and the dashboard is open at http://localhost:3000:
 
-1. Click the **Computation Progress** tab
-2. Click the **`demo-akamai-1`** preset button (session ID is pre-filled)
-3. Leave query time at **250** and click **Query All Nodes**
+1. Click the **Deploy Metric** tab and deploy `cirr` with the CIRR expression
+2. Click the **Computation Progress** tab, select `cirr`, and click the **`sess-0`** preset
+3. Set query time to **250** and click **Snapshot**
 
 You'll immediately see every sub-computation's result:
 
@@ -208,21 +213,21 @@ Try changing the query time to **120** (before the buffer event) and clicking ag
 - **Leaf nodes** (green) hold raw state computed from ingested events
 - **Derived nodes** (blue) hold recomputed results from their children
 
-Each result is a local point-in-time lookup (~10ms per agent invoke) — no cascading RPC. The push cascade has already propagated all changes upward.
+On Golem each result is a local point-in-time lookup (~10ms per agent invoke) — no cascading RPC. The push cascade has already propagated all changes upward. On Temporal the same read is a workflow query on `session:sess-0:cirr`; the worker replays that session's recorded events, then looks up the node at time *t*.
 
 ### Viewing aggregation results
 
 Once you've seen the per-session sub-computations, switch to aggregated metrics:
 
 1. Click the **Live Dashboard** tab
-2. Click **`cdn: akamai`** — results appear immediately
+2. Click **`aggregator-cirr-cdn-akamai`** — results appear immediately
 
 The metrics show cross-session totals for all 3 akamai sessions:
 - **Count** = 3 (three sessions on this CDN)
 - **Sum** — total CIRR rebuffering duration (seconds) across all 3 sessions
 - **Avg** — average CIRR per session (sum ÷ 3)
 
-Click **`cdn: cloudfront`** or **`cdn: fastly`** to compare CDNs.
+Click **`aggregator-cirr-cdn-cloudfront`** or **`aggregator-cirr-cdn-fastly`** to compare CDNs.
 
 ### Cleanup
 
@@ -233,42 +238,77 @@ Press `Ctrl+C` to stop the dashboard. The demo script automatically stops Golem 
 This project merges the TimeLine DSL — a composable language for temporal analytics over event
 streams — with a durable runtime. The default runtime is Golem: each node in a timeline expression
 maps to a durable Golem agent (worker). The same `SessionGraph` can also run on Temporal, as one
-workflow per session and metric. On Golem the architecture is **fully push-based**: leaf nodes
-ingest events and push state changes upward through the agent tree. Derived nodes recompute
-incrementally on each notification and cascade changes to their parents. Point-in-time queries are
-local lookups on precomputed state — no cascading RPC at query time.
+workflow per session and metric. The graph math is the same on both backends. What changes is where
+the graph lives and how an event moves through it.
+
+On Golem the architecture is **fully push-based**: leaf nodes ingest events and push state changes
+upward through the agent tree. Derived nodes recompute incrementally on each notification and
+cascade changes to their parents. Point-in-time queries are local lookups on precomputed state —
+no cascading RPC at query time.
+
+On Temporal the same push happens in process during a workflow update. A point-in-time query
+replays that session's recorded events, then looks up the node at time *t*.
 
 ### Architecture
 
-```text
-                          ┌─────────────────┐
-                          │ TimelineDriver  │  (1) Walks the DSL tree, spawns agents,
-                          │ (orchestrator)  │      wires ParentRef / AggregatorRef
-                          └────────┬────────┘
-                                   │ spawns & wires
-              ┌────────────────────┼────────────────────┐
-              ▼                    ▼                    ▼
-   ┌──────────────────┐ ┌──────────────────┐  ┌──────────────────┐
-   │ EventProcessor   │ │ EventProcessor   │  │ EventProcessor   │
-   │ (leaf: has_exist)│ │ (leaf: latest)   │  │ (leaf: within)   │
-   └────────┬─────────┘ └────────┬─────────┘  └────────┬─────────┘
-            │ push               │ push                │ push
-            ▼                    ▼                     ▼
-   ┌──────────────────┐ ┌──────────────────┐
-   │TimelineProcessor │ │TimelineProcessor │  (2) Receives on_child_state_changed,
-   │ (derived: And)   │ │ (derived: EqualTo│      recomputes, pushes to parent
-   └────────┬─────────┘ └────────┬─────────┘
-            │ push               │ push
-            └────────┬───────────┘
-                     ▼
-          ┌──────────────────┐       ┌──────────────────┐
-          │TimelineProcessor │──────▶│   Aggregator     │  (3) Root pushes deltas
-          │ (root: Duration) │ delta │ (cross-session)  │      to aggregator
-          └──────────────────┘       └──────────────────┘
+A CIRR timeline for session `sess-42` and metric `cirr` has eight nodes. Names come from
+`TimeLineOp::numbered_nodes()` (pre-order depth-first, root = 1) and `AgentName::for_node`:
+`{session}-{metric}-{operation}-{n}`. The number is tree position. Examples:
+`sess-42-cirr-duration-where-1`, `sess-42-cirr-has-existed-4`. The driver is
+`TimelineDriver("sess-42")`. The aggregator is `aggregator-cirr-cdn-akamai`.
+
+On Golem each of those node names is a durable agent. On Temporal the node names are keys inside
+workflow `session:sess-42:cirr`; only the aggregator name is a Temporal workflow id.
+
+#### Golem: one agent per clause
+
+```mermaid
+flowchart TD
+    kafka["Kafka event for sess-42"] --> feeder["Dashboard feeder"]
+    feeder --> init["TimelineDriver sess-42<br/>spawns one agent per tree node"]
+    init --> leaf["add_event on each matching leaf<br/>sess-42-cirr-has-existed-4"]
+    leaf --> push["Leaf RPC to parent<br/>on_child_state_changed"]
+    push --> root["Cascade continues node by node<br/>until duration-where-1"]
+    root --> agg["Root RPC to aggregator agent<br/>aggregator-cirr-cdn-akamai"]
+    dash["Dashboard"] --> query["get_leaf_result / get_derived_result<br/>on that one agent"]
 ```
 
+The driver walks the DSL tree, spawns the agents, and wires each node's `ParentRef`. The root
+gets an `AggregationTarget` (`metric` plus `AggregationConfig`). Leaves ingest events. Derived
+nodes receive `on_child_state_changed`, recompute, and push to their parent. The root reports
+its latest `SessionReport` to the aggregator.
+
+#### Temporal: one workflow per session and metric
+
+```mermaid
+flowchart TD
+    kafka["Kafka event<br/>key = playback session id<br/>payload = player event"] --> feeder["Dashboard feeder"]
+    feeder --> first{"First event for this<br/>session + metric?"}
+    first -->|yes| start["Start workflow<br/>id = session:sess-42:cirr"]
+    first -->|no| ingest
+    start --> ingest["Workflow update: ingest<br/>leaves + event"]
+
+    ingest --> history["Session workflow history<br/>input + recorded events"]
+    history --> replay["Worker replays SessionGraph<br/>leaf update → parent cascade → root"]
+    replay --> contrib{"Root has a value and<br/>a group-by bucket?"}
+    contrib -->|yes| agg["Client starts or updates<br/>aggregator workflow<br/>aggregator-cirr-cdn-akamai"]
+    contrib -->|no| wait["Workflow stays open"]
+    agg --> wait
+
+    dash["Dashboard"] --> q1["Query session workflow<br/>leaf_at / derived_at at time t"]
+    dash --> q2["Query aggregator workflow<br/>result / result_at"]
+    q1 --> replay
+    q2 --> fold["Aggregator folds its<br/>Report / Remove commands"]
+```
+
+Initialize starts the session workflow. Ingest is a workflow update. A dashboard read is a
+workflow query. The tree for this session and metric lives inside that one workflow.
 
 ### Data flow
+
+The node math is the same. The hop that carries an event through the graph depends on the backend.
+
+**Golem path**
 
 1. **Event ingestion** — An event arrives at an `EventProcessor` via `add_event`.
 2. **Leaf computation** — The leaf evaluates its operation (e.g., "has `status == error` ever been true?")
@@ -276,12 +316,30 @@ local lookups on precomputed state — no cascading RPC at query time.
 3. **Parent notification** — If the state changed, the leaf calls `on_child_state_changed` on its parent
    `TimelineProcessor` (identified by the `ParentRef` wired during initialization).
 4. **Derived recomputation** — The `TimelineProcessor` updates its own state and, if changed, pushes
-   upward to *its* parent. This cascade continues until the root node is reached.
-5. **Aggregator update** — If the root node has an `AggregatorRef`, it computes the delta between the
-   old and new numeric value and calls `on_delta` on the `Aggregator` agent. The aggregator maintains
-   only running accumulators (sum, count), so each session contributes O(1) memory.
+   upward to *its* parent. Boolean `And` / `Or` nodes re-evaluate at every later boundary already
+   stored on either child. This cascade continues until the root node is reached.
+5. **Aggregator update** — If the root has an `AggregationTarget` and the session's group value is
+   known, it sends `report(SessionReport)` to the aggregator for that group. A later report from
+   the same session replaces the previous value. If the session moves to another group, the root
+   first calls `remove_session` on the old aggregator. The aggregator keeps each session's latest
+   `SessionValue` (`Fixed`, or `Rising` while a duration is still accumulating). Count, sum, avg,
+   min, and max are computed at query time from those latest values. A rising duration includes
+   time so far, so a later query can grow without a new event.
 6. **Query** — `get_leaf_result(t)` or `get_derived_result(t)` performs a local point lookup on the
-   precomputed `StateDynamicsTimeLine`. No RPC cascade is needed.
+   precomputed state. Duration nodes keep climbing and flat stretches in `duration_segments`, so a
+   past query returns the duration that had accumulated by that time. No RPC cascade is needed.
+
+**Temporal path**
+
+1. **Initialize** — Start `TimelineSessionWorkflow` with id `session:{session}:{metric}`.
+2. **Ingest** — One workflow update carrying `{ leaves, event }`. The worker appends the event and
+   rebuilds the in-memory graph by replaying every recorded event. Leaves, parents, and the root
+   run in process.
+3. **Aggregator update** — If the update returns a `SessionContribution`, the Temporal client
+   starts or updates the aggregator workflow with `Report`. If the session moved groups, the
+   client first sends `Remove` to the old aggregator.
+4. **Query** — A node read is a workflow query (`leaf_at` / `derived_at`) on the session workflow.
+   An aggregate read is a query (`result` / `result_at`) on the aggregator workflow.
 
 ### Backends: Golem and Temporal
 
@@ -312,7 +370,7 @@ flowchart TD
     dash["Dashboard"] --> query["get_leaf_result / get_derived_result<br/>on that one agent"]
 ```
 
-1. `TimelineDriver("sess-42").initialize_timeline(cirr, …)` creates and wires the agents.
+1. `TimelineDriver("sess-42").initialize_timeline("cirr", cirr, …)` creates and wires the agents.
 2. `EventProcessor("sess-42-cirr-has-existed-4").add_event(event)` updates that leaf.
 3. If the leaf state changed, the leaf RPCs its parent with `on_child_state_changed`.
 4. Each parent recomputes and RPCs further up.
@@ -331,7 +389,7 @@ On Temporal, one playback session plus one metric is one long-running workflow. 
 events. Each new event is a workflow **update**. Each dashboard read is a workflow **query**.
 
 The node names still exist (`sess-42-cirr-has-existed-4` and the rest), as keys inside
-`SessionGraph`. They are not separate running instances. The aggregator is a second workflow,
+`SessionGraph`. The running unit is the session workflow. The aggregator is a second workflow,
 `aggregator-cirr-cdn-akamai`, shared across sessions in that bucket.
 
 ```mermaid
@@ -403,13 +461,22 @@ language, the graph, and the answers are the same.
 
 ### How to understand the internal details
 
+The walkthrough below is the **Golem path**, which is the default. The same three steps on
+Temporal are: initialize starts workflow `session:{session}:{metric}`, ingest is a workflow
+update, and a query is a workflow query. Node names such as `readme-play-state-equal-to-1`
+are keys inside that session workflow. The aggregator name `aggregator-play-state-cdn-x` is
+a Temporal workflow id.
+
 Use `golem agent invoke` to submit a timeline expression to the driver. Arguments use the
 CLI's Rust syntax: struct variants are written `Variant({ field: value })`, newtypes such as
-column names are plain strings, and options are `Some(...)` / `None`. For example,
+metric names and column names are plain strings, and options are `Some(...)` / `None`.
+`initialize_timeline` takes the metric name, the timeline, and the optional aggregation
+config. For example, metric `play-state` computing
 `latest_event_to_state(playerStateChange) == "play"`, aggregated by `cdn`:
 
 ```shell
 golem agent invoke 'TimelineDriver("readme")' initialize_timeline \
+  '"play-state"' \
   'Compare({ op: EqualTo, timeline: TlLatestEventToState("playerStateChange"), value: StringValue("play") })' \
   'Some({ group_by_column: "cdn", functions: [Count, Sum, Avg] })'
 ```
@@ -417,37 +484,51 @@ golem agent invoke 'TimelineDriver("readme")' initialize_timeline \
 The driver spawns and wires the agents and returns their names:
 
 ```text
-InitializeResult { root_agent: "readme-equal-to-1", leaf_agents: ["readme-latest-event-to-state-2"] }
+InitializeResult { root_agent: "readme-play-state-equal-to-1", leaf_agents: ["readme-play-state-latest-event-to-state-2"] }
 ```
 
 Pass `None` instead of the aggregation config to skip aggregation. In Rust code, use
 `timeline_client::TimelineClient`, which renders these arguments from the shared
 `common_lib` types and decodes results back into them.
 
+On Temporal, initialize starts `session:readme:play-state` with that same metric, timeline,
+and aggregation config.
+
 ### Feed events
 
-Send events to the leaf agents returned by `initialize_timeline`:
+**Golem path.** Send events to the leaf agents returned by `initialize_timeline`:
 
 ```shell
-golem agent invoke 'EventProcessor("readme-latest-event-to-state-2")' add_event \
+golem agent invoke 'EventProcessor("readme-play-state-latest-event-to-state-2")' add_event \
   '{ time: 1, fields: [{ column: "playerStateChange", value: StringValue("play") }, { column: "cdn", value: StringValue("x") }] }'
 
-golem agent invoke 'EventProcessor("readme-latest-event-to-state-2")' add_event \
+golem agent invoke 'EventProcessor("readme-play-state-latest-event-to-state-2")' add_event \
   '{ time: 5, fields: [{ column: "playerStateChange", value: StringValue("pause") }, { column: "cdn", value: StringValue("x") }] }'
 ```
 
+**Temporal path.** The feeder sends one `ingest` update to `session:readme:play-state` with
+the matching leaf names and the event. The worker applies the event to those leaves and
+walks the tree in process.
+
 ### Query results
 
+**Golem path.** Each read hits one agent:
+
 ```shell
-golem agent invoke 'EventProcessor("readme-latest-event-to-state-2")' get_leaf_result 3
+golem agent invoke 'EventProcessor("readme-play-state-latest-event-to-state-2")' get_leaf_result 3
 # Ok(Some(StatePoint { t1: 1, t2: Some(5), value: EventValue::StringValue("play") }))
 
-golem agent invoke 'TimelineProcessor("readme-equal-to-1")' get_derived_result 6
+golem agent invoke 'TimelineProcessor("readme-play-state-equal-to-1")' get_derived_result 6
 # Ok(Some(StatePoint { t1: 5, t2: None, value: EventValue::BoolValue(false) }))
 
-golem agent invoke 'Aggregator("aggregator-cdn-x")' get_aggregation_result
-# AggregationResult { count: 1, sum: 0.0, avg: 0.0, min: None, max: None }
+golem agent invoke 'Aggregator("aggregator-play-state-cdn-x")' get_aggregation_result
+# AggregationResult { count: 1, sum: 0.0, avg: 0.0, min: Some(0.0), max: Some(0.0) }
 ```
+
+`get_aggregation_result_at` takes an event time and includes durations that are still rising.
+
+**Temporal path.** The same node read is a query on `session:readme:play-state`. The
+aggregate read is a query on workflow `aggregator-play-state-cdn-x`.
 
 Add `--format json` for machine-readable output.
 
@@ -455,93 +536,104 @@ Add `--format json` for machine-readable output.
 
 This section walks through a realistic end-to-end deployment of CIRR at a hypothetical
 streaming platform (think Disney+, Netflix, etc.) where player telemetry events flow through
-Pulsar or Kafka.
+Pulsar or Kafka. The walkthrough is the **Golem path**. On Temporal the same feeder still
+initializes the session and picks the matching leaves; initialize starts
+`session:{session}:{metric}`, ingest is a workflow update, and a query is a workflow query.
 
 ### End-to-end architecture
 
 ```text
 ┌────────────────┐     ┌───────────────┐      ┌────────────────────────────────────┐
-│  Video Players │────▶│  Pulsar/Kafka │────▶ │  Feeder (Pulsar Consumer)          │
+│  Video Players │────▶│  Pulsar/Kafka │────▶ │  Dashboard feeder                  │
 │  (millions of  │     │  Topic:       │      │                                    │
 │   sessions)    │     │  player-events│      │  1. Extract session_id from msg    │
-└────────────────┘     └───────────────┘      │  2. If new session:                │
-                                              │     → initialize_timeline(sess_id) │
-                                              │  3. Route event to leaf agents     │
-                                              │     using naming convention:       │
-                                              │     "{sess_id}-node-{N}"           │
+└────────────────┘     └───────────────┘      │  2. If new session: initialize     │
+                                              │     the metric for that session    │
+                                              │  3. Route event to matching leaves │
+                                              │     "{session}-{metric}-{suffix}"  │
                                               └──────────────┬─────────────────────┘
                                                              │
                                               ┌──────────────▼─────────────────────┐
-                                              │         Golem Cloud (K8s)          │
+                                              │     Golem Cloud (K8s)              │
+                                              │     or Temporal workflows          │
                                               │                                    │
                                               │  ┌──────────┐    ┌──────────┐      │
                                               │  │  Leaf    │    │  Leaf    │      │
-                                              │  │  Agents  │──▶ │ Derived  │──▶ ..│
-                                              │  │(per sess)│    │  Agents  │      │
+                                              │  │  nodes   │──▶ │ Derived  │──▶ ..│
+                                              │  │(per sess │    │  nodes   │      │
+                                              │  │ + metric)│    │          │      │
                                               │  └──────────┘    └────┬─────┘      │
                                               │                      │             │
                                               │               ┌──────▼──────┐      │
                                               │               │ Aggregator  │      │
-                                              │               │ (per CDN)   │      │
+                                              │               │ (per metric │      │
+                                              │               │  and group) │      │
                                               │               └─────────────┘      │
                                               └────────────────────────────────────┘
 ```
 
-The feeder is a standalone process (not a Golem agent) that bridges the message broker
-and Golem. Here is the event routing logic:
+The dashboard feeder is a standalone process that bridges Kafka and the selected backend.
+On Golem it calls agents. On Temporal, initialize starts the session workflow and ingest is
+a workflow update. Here is the event routing logic:
 
 ```text
                     ┌──────────────────────────────────────────────────────────────┐
-                    │          Feeder (Consumer)                                   │
+                    │          Dashboard feeder                                    │
                     │                                                              │
-                    │  Event arrives from Pulsar:                                  │
-                    │  { session_id: "sess-42",                                    │
-                    │    time: 7,                                                  │
-                    │    event: [("playerStateChange",                             │
-                    │             "buffer")] }                                     │
+                    │  Event arrives from Kafka, key = session id:                 │
+                    │  { time: 7,                                                  │
+                    │    fields: [{ column: "playerStateChange",                   │
+                    │               value: "buffer" }] }                           │
                     │                                                              │
                     │  1. session_id = "sess-42"                                   │
                     │                                                              │
-                    │  2. Call initialize_timeline on TimelineDriver("sess-42")    │
-                    │     (idempotent — first call spawns agents; later calls      │
-                    │      return the same InitializeResult)                       │
+                    │  2. Initialize metric "cirr" for sess-42                     │
+                    │     Golem: TimelineDriver("sess-42")                         │
+                    │            .initialize_timeline("cirr", cirr, agg)           │
+                    │     Temporal: start workflow session:sess-42:cirr            │
                     │                                                              │
                     │  3. Column is "playerStateChange"                            │
-                    │     → route to has-existed-4 AND latest-event-to-state-8     │
+                    │     → route to sess-42-cirr-has-existed-4                    │
+                    │        AND sess-42-cirr-latest-event-to-state-8              │
                     │                                                              │
                     │     If column were "userAction"                              │
-                    │     → route to has-existed-within-6 only                     │
+                    │     → route to sess-42-cirr-has-existed-within-6 only        │
                     └────────────┬─────────────────┬───────────────────────────────┘
                                  │                 │
               ┌──────────────────▼───┐   ┌─────────▼─────────────────────────────┐
-              │  EventProcessor      │   │  EventProcessor                       │
-              │  "sess-42-has-       │   │  "sess-42-latest-event-to-state-8"    │
-              │   existed-4"         │   │  (TlLatestEventToState)               │
-              │  (TlHasExisted)      │   │                                       │
+              │  Leaf node           │   │  Leaf node                            │
+              │  "sess-42-cirr-      │   │  "sess-42-cirr-latest-event-to-       │
+              │   has-existed-4"     │   │   state-8"                            │
+              │  (TlHasExisted)      │   │  (TlLatestEventToState)               │
               └──────────────────────┘   └───────────────────────────────────────┘
 ```
 
 Note that **one event can fan out to multiple leaves**. A `playerStateChange` event
-must be sent to both `has-existed-4` (which checks "has play ever existed?") and `latest-event-to-state-8`
-(which tracks the latest state). The feeder is responsible for this fan-out.
+must reach both `has-existed-4` (which checks "has play ever existed?") and
+`latest-event-to-state-8` (which tracks the latest state). The feeder is responsible
+for this fan-out.
 
-The routing logic is static and identical for every session:
+The dashboard registry derives the routing table from the compiled metric. Names include
+the metric so two metrics on one session do not share nodes:
 
 ```rust
-// Static routing table — derived once from the CIRR workflow
-fn route_event(session_id: &str, column: &str) -> Vec<String> {
+// Routing table derived once from the registered CIRR metric
+fn route_event(session_id: &str, metric: &str, column: &str) -> Vec<String> {
     match column {
         "playerStateChange" => vec![
-            format!("{session_id}-has-existed-4"),
-            format!("{session_id}-latest-event-to-state-8"),
+            format!("{session_id}-{metric}-has-existed-4"),
+            format!("{session_id}-{metric}-latest-event-to-state-8"),
         ],
         "userAction" => vec![
-            format!("{session_id}-has-existed-within-6"),
+            format!("{session_id}-{metric}-has-existed-within-6"),
         ],
         _ => vec![], // unknown column, ignore
     }
 }
 ```
+
+On Golem those names are `EventProcessor` agents and the feeder calls `add_event` on each.
+On Temporal the feeder sends one `ingest` update with that leaf list.
 
 ### Runtime event flow — Afsal and John watch movies
 
@@ -552,7 +644,7 @@ Timeline: 8 PM Friday
   session_id = "afsal-mando-1"             session_id = "john-moana-1"
           │                                         │
           ▼                                         ▼
-  ┌─── Pulsar Topic: player-events ─────────────────────────────────┐
+  ┌─── Kafka Topic: player-events ──────────────────────────────────┐
   │ {sid:"afsal-mando-1", time:1, playerStateChange:"play"}         │
   │ {sid:"john-moana-1",  time:1, playerStateChange:"play"}         │
   │ {sid:"afsal-mando-1", time:5, playerStateChange:"buffer"}       │
@@ -567,48 +659,63 @@ Timeline: 8 PM Friday
                              │
               ┌──────────────┼──────────────┐
               ▼                             ▼
-  Afsal's agent tree:                          John's agent tree:
-  afsal-mando-1-duration-where-1 (root)       john-moana-1-duration-where-1 (root)
-  afsal-mando-1-and-2                         john-moana-1-and-2
+  Afsal's CIRR graph:                          John's CIRR graph:
+  afsal-mando-1-cirr-duration-where-1 (root)  john-moana-1-cirr-duration-where-1 (root)
+  afsal-mando-1-cirr-and-2                    john-moana-1-cirr-and-2
   ...                                         ...
-  afsal-mando-1-latest-event-to-state-8       john-moana-1-latest-event-to-state-8
+  afsal-mando-1-cirr-latest-event-to-state-8  john-moana-1-cirr-latest-event-to-state-8
               │                             │
               ▼                             ▼
-  ┌───────────────────┐         ┌───────────────────┐
-  │ aggregator-cdn-a  │         │ aggregator-cdn-b  │
-  │ (Akamai)          │         │ (Cloudfront)      │
-  └───────────────────┘         └───────────────────┘
+  ┌─────────────────────────┐   ┌─────────────────────────┐
+  │ aggregator-cirr-cdn-a   │   │ aggregator-cirr-cdn-b   │
+  │ (Akamai)                │   │ (Cloudfront)            │
+  └─────────────────────────┘   └─────────────────────────┘
 ```
 
-**At any given instant**, most of these agents are **suspended** (not in memory).
+**Golem path.** At any given instant, most of these agents are **suspended** (not in memory).
 Only the agents currently processing a push notification are active. When Afsal's
 `playerStateChange:"buffer"` event arrives:
 
-1. Feeder calls `add_event` on `afsal-mando-1-has-existed-4` and `afsal-mando-1-latest-event-to-state-8`
+1. Feeder calls `add_event` on `afsal-mando-1-cirr-has-existed-4` and `afsal-mando-1-cirr-latest-event-to-state-8`
 2. `has-existed-4` wakes (~1ms), evaluates "has play existed?" → yes, pushes `true` to `and-3`, suspends
 3. `and-3` wakes (~1ms), evaluates `And(true, ...)` → pushes to `and-2`, suspends
-4. ... cascade continues to `duration-where-1` (TlDurationWhere) → pushes delta to `aggregator-cdn-a`
+4. ... cascade continues to `duration-where-1` (TlDurationWhere) → reports the latest session value to `aggregator-cirr-cdn-a`
 5. Meanwhile, `latest-event-to-state-8` wakes (~1ms), records latest state as `"buffer"`, pushes to `equal-to-7`, suspends
 6. `equal-to-7` evaluates `EqualTo("buffer", "buffer")` → `true`, pushes to `and-2`
 7. All agents suspend. Total wall time: ~5–10ms. Total agents in memory during this: ~5
 
 All of John's agents remain completely suspended during this — zero cost.
 
+**Temporal path.** Afsal's session is workflow `session:afsal-mando-1:cirr`. The feeder
+sends one `ingest` update. The worker replays the recorded events and walks the tree in
+process. If the root can report, the client updates aggregator workflow
+`aggregator-cirr-cdn-a`. John's session is a separate workflow, `session:john-moana-1:cirr`.
+Idle sessions stay as open workflows whose history is the event list.
+
 ### Querying results
 
 **Per-session query** — "What is Afsal's CIRR duration right now?"
 
+Golem:
+
 ```shell
-golem agent invoke 'TimelineProcessor("afsal-mando-1-duration-where-1")' get_derived_result 100
+golem agent invoke 'TimelineProcessor("afsal-mando-1-cirr-duration-where-1")' get_derived_result 100
 ```
 
-This is a local point lookup on `duration-where-1`'s precomputed state — no RPC cascade.
+This is a local point lookup on that agent's stored duration segments — no RPC cascade.
+
+Temporal: a query on `session:afsal-mando-1:cirr` that looks up
+`afsal-mando-1-cirr-duration-where-1` at time 100 after replaying the session's events.
 
 **Cross-session query** — "What is the average CIRR across all Akamai sessions?"
 
+Golem:
+
 ```shell
-golem agent invoke 'Aggregator("aggregator-cdn-a")' get_aggregation_result
+golem agent invoke 'Aggregator("aggregator-cirr-cdn-a")' get_aggregation_result
 ```
+
+Temporal: a query on aggregator workflow `aggregator-cirr-cdn-a`.
 
 ## TimeLine DSL Operations
 
@@ -622,40 +729,51 @@ golem agent invoke 'Aggregator("aggregator-cdn-a")' get_aggregation_result
 | `GreaterThanOrEqual(timeline, value)` | Derived | Is the timeline state ≥ a constant? |
 | `LessThan(timeline, value)` | Derived | Is the timeline state less than a constant? |
 | `LessThanOrEqual(timeline, value)` | Derived | Is the timeline state ≤ a constant? |
-| `And(left, right)` | Derived | Boolean AND of two timelines |
-| `Or(left, right)` | Derived | Boolean OR of two timelines |
+| `And(left, right)` | Derived | Boolean AND of two timelines. Re-evaluates at every later boundary already stored on either child, so a seek window that expires after buffering has started still flips the combination at the expiry time. |
+| `Or(left, right)` | Derived | Boolean OR of two timelines. Same later-boundary recheck as `And`. |
 | `Not(timeline)` | Derived | Negate a boolean timeline |
-| `TlDurationWhere(timeline)` | Derived | Cumulative duration where timeline is true. Uses a `DurationState` — `Climbing { base, since }` while true, `Flat { value }` while false — so queries at time *t* return `base + (t − since)` without storing per-tick data. |
-| `TlDurationInCurState(timeline)` | Derived | Duration in the current state. Resets to `Climbing { base: 0, since: t }` on every state change; queries return elapsed time since the last transition. |
+| `TlDurationWhere(timeline)` | Derived | Cumulative duration where timeline is true. Stores climbing and flat stretches in `duration_segments`: `Climbing { base, since }` while true, `Flat { value }` while false. A query at time *t* finds the stretch covering *t* and returns the duration accumulated by *t*, including stretches that have since ended. While climbing, a later query includes time so far. |
+| `TlDurationInCurState(timeline)` | Derived | Duration in the current state. Starts a new `Climbing { base: 0, since: t }` stretch on every state change. A query at time *t* returns elapsed time in the state that held at *t*. |
 
 ## Cross-Session Aggregation
 
-The **Aggregator** agent enables metrics across multiple independent sessions (e.g., "average CIRR
-across all sessions on CDN X"). Each session's root `TimelineProcessor` is wired to a shared
-`Aggregator` agent during initialization.
+The aggregator enables metrics across multiple independent sessions (e.g., "average CIRR
+across all sessions on CDN X"). On Golem it is an `Aggregator` agent named
+`aggregator-{metric}-{column}-{value}`. On Temporal the same name is a workflow id. Each
+session's root reports to the aggregator of its current group.
 
 **How it works:**
 
-- When the root node's value changes (e.g., CIRR duration goes from 2 → 5), it computes the
-  **delta** (5 − 2 = 3) and calls `on_delta(3.0)` on the aggregator.
-- The aggregator maintains only running accumulators (`sum`, `count`), so adding more sessions
-  costs O(1) memory per session — no per-session history is stored in the aggregator.
-- `register_session` is called once per session during initialization to increment the count.
-- Query `get_aggregation_result` at any time to get `{ count, sum, avg, min, max }`.
+- When the root has a numeric value and the session's group-by value is known, it sends
+  `report(SessionReport { session, time, value })`. `value` is `Fixed { value }` or, while a
+  duration is still accumulating, `Rising { base, since }`.
+- A later report from the same session replaces that session's previous value.
+- If the session moves to another group, the root (Golem) or the Temporal client first
+  calls `remove_session` / `Remove` on the old aggregator.
+- The aggregator stores one latest `SessionValue` per session. Count, sum, avg, min, and max
+  are computed at query time from those latest values.
+- Duration can still be rising, so a later query includes time so far. `get_aggregation_result`
+  uses the latest reported event time. `get_aggregation_result_at(t)` evaluates every session
+  at time *t*.
+- Query either method to get `{ count, sum, avg, min, max }`.
 
 | Aggregation | Description |
 |-------------|-------------|
-| `Count` | Number of registered sessions |
-| `Sum` | Running sum of all deltas |
+| `Count` | Number of sessions currently reported in the group |
+| `Sum` | Sum of each session's latest value at the query time |
 | `Avg` | `sum / count` |
-| `Min` | Minimum value seen (not yet tracked) |
-| `Max` | Maximum value seen (not yet tracked) |
+| `Min` | Smallest session value at the query time |
+| `Max` | Largest session value at the query time |
 
 ## System Design: Capacity Planning at Scale
 
 This section walks through what a production deployment looks like at streaming-platform scale
-(e.g., Disney+, Netflix), how many agents exist, how many are actually in memory at any instant, and what
-the Kubernetes deployment looks like.
+(e.g., Disney+, Netflix). The numbers below are the **Golem path**: how many agents exist, how
+many are actually in memory at any instant, and what the Kubernetes deployment looks like.
+
+On Temporal the unit is one workflow per session and metric, plus one aggregator workflow per
+group. Each ingest or query currently replays that session's event list. Idle sessions stay as
+open workflows. The session-metric graph lives in that one workflow.
 
 ### Agents per session
 
@@ -673,7 +791,9 @@ TlDurationWhere(
 )
 ```
 
-The `TimelineDriver` walks this tree and spawns one agent per node:
+On Golem the `TimelineDriver` walks this tree and spawns one agent per node, named
+`{session}-{metric}-{operation}-{n}`. On Temporal the same eight nodes live inside
+`session:{session}:{metric}`:
 
 ```text
                     TlDurationWhere          ← TimelineProcessor
@@ -687,13 +807,14 @@ The `TimelineDriver` walks this tree and spawns one agent per node:
               TlHasExistedWithin             ← EventProcessor
 ```
 
-| Agent type | Count per session |
+| Agent type | Count per session and metric |
 |---|---|
 | EventProcessor (leaf) | 3 |
 | TimelineProcessor (derived) | 5 |
-| **Total per session** | **8** |
+| **Total per session and metric** | **8** |
 
-Plus 1 shared `Aggregator` per CDN (not per session).
+Plus 1 shared aggregator per metric and CDN value (not per session), e.g.
+`aggregator-cirr-cdn-akamai`.
 
 ### Disney+ / Netflix scale estimate
 
@@ -701,7 +822,7 @@ Plus 1 shared `Aggregator` per CDN (not per session).
 |---|---|
 | Total subscribers | ~150 M |
 | Peak concurrent streams | ~10 M |
-| Agents per session | 8 |
+| Agents per session and metric | 8 |
 | **Total agents at peak** | **~80 M** |
 | CDNs (aggregator agents) | ~10–50 |
 
@@ -718,8 +839,8 @@ wakes agents one at a time up the tree:
 t=0ms    EventProcessor (leaf)        ← wakes, processes event, pushes to parent, suspends
 t=10ms   TimelineProcessor (And)      ← wakes, recomputes, pushes to parent, suspends
 t=20ms   TimelineProcessor (And)      ← wakes, recomputes, pushes to parent, suspends
-t=30ms   TimelineProcessor (Duration) ← wakes, recomputes, pushes delta to aggregator, suspends
-t=40ms   Aggregator                   ← wakes, adds delta to sum, suspends
+t=30ms   TimelineProcessor (Duration) ← wakes, recomputes, reports SessionReport, suspends
+t=40ms   Aggregator                   ← wakes, stores that session's latest value, suspends
 ```
 
 Each agent invoke takes **~10ms** (wake + execute + persist + suspend). At any instant, only the
@@ -750,7 +871,7 @@ These are the pods that execute agent (worker) code. Each pod hosts many agents 
 
 | Resource | Estimate | Notes |
 |---|---|---|
-| Memory per active agent | ~1–5 MB | `StateDynamicsTimeLine` + `DurationState` + WASM runtime overhead |
+| Memory per active agent | ~1–5 MB | `StateDynamicsTimeLine` + duration segments + WASM runtime overhead |
 | In-memory agents per pod | ~500–2,000 | Depends on pod memory limit |
 | Pod memory | 4–8 GB | Standard for worker executor pods |
 | **Pods needed (steady state)** | **8–20** | For ~40,000 concurrently active agents |
@@ -791,9 +912,9 @@ and never hit the network.
    creation, but each driver runs once and suspends. Golem can spread creation across executor pods.
 3. Events start flowing: ~10M events/min across 2M sessions. The push cascade processes each
    event in ~50ms end-to-end (5 agents × ~10ms each). Around ~50,000 agents are in memory at any instant.
-4. Each session's root pushes deltas to its CDN's `Aggregator`. With 10 CDNs, each aggregator
-   handles ~1M sessions but only processes one `on_delta` call at a time — it's a simple
-   `sum += delta`, so it never becomes a bottleneck.
+4. Each session's root reports its latest value to its CDN's aggregator. With 10 CDNs, each
+   aggregator handles ~1M sessions but only processes one `report` call at a time — it replaces
+   that session's stored value, so it never becomes a bottleneck.
 5. An hour later, 1M users stop watching. Their agents remain suspended in storage but cost
    zero memory and zero compute. They can be resumed if needed for historical queries.
 
@@ -803,18 +924,22 @@ and never hit the network.
 |---|---|
 | **Agent creation burst** (millions of agents at once) | Golem lazy-creates agents on first invocation. The `TimelineDriver` itself can be parallelized across sessions. Rate-limit session initialization if needed. |
 | **Storage growth** (80M serialized agents) | Serialized state is small (~1 KB). Implement TTL-based cleanup for completed sessions. Golem's persistence layer supports compaction. |
-| **Hot aggregator** (one aggregator per CDN receiving millions of deltas) | `on_delta` is O(1) — a single addition. If a single CDN has 5M sessions and each emits ~2 events/min, that's ~170K deltas/sec to one aggregator. May need sharding (e.g., `aggregator-cdn-x-shard-0`) for extreme cases. |
+| **Hot aggregator** (one aggregator per metric and CDN receiving millions of reports) | `report` replaces one session's latest value. Query-time fold is linear in the sessions of that group. If a single CDN has 5M sessions and each emits ~2 events/min, that's ~170K reports/sec to one aggregator. May need sharding (e.g., `aggregator-cirr-cdn-x-shard-0`) for extreme cases. |
 | **Cold-start latency** (resuming a suspended agent) | Golem's resume time is ~10ms. For latency-sensitive paths, keep agents warm with periodic heartbeats. |
-| **Event ordering across leaves** | The push-based model processes events per-leaf independently. Two leaves in the same session may receive events at different wall-clock times. The `And`/`Or` nodes use `time + 1` lookups to see the latest state, which handles this correctly for monotonically increasing timestamps. |
+| **Event ordering across leaves** | The push-based model processes events per-leaf independently. Two leaves in the same session may receive events at different wall-clock times. `And` / `Or` rebuild the combination from both child timelines at every stored boundary, including later expiries already recorded on the other child. |
 
 ## Deployment Strategy: One Component, Many Metrics
 
 ### The core idea
 
-The `timeline-core` WASM component is deployed **once** to the Golem cluster. It contains all four
-agent types (EventProcessor, TimelineProcessor, TimelineDriver, Aggregator) — these are general-purpose
-building blocks, not metric-specific. Every metric expression (CIRR, Time-to-First-Play, engagement
-scores, etc.) uses the same deployed component. There is no per-metric deployment.
+On the Golem path, the `timeline-core` WASM component is deployed **once** to the Golem cluster.
+It contains all four agent types (EventProcessor, TimelineProcessor, TimelineDriver, Aggregator) —
+these are general-purpose building blocks, not metric-specific. Every metric expression (CIRR,
+Time-to-First-Play, engagement scores, etc.) uses the same deployed component. There is no
+per-metric deployment.
+
+On Temporal the same `timeline-core` compute runs inside `timeline-temporal-worker`. A new
+metric is still a registry entry. Each session and metric becomes one workflow.
 
 ```text
 ┌────────────────────────────────────────────────────────────────┐
@@ -828,16 +953,18 @@ scores, etc.) uses the same deployed component. There is no per-metric deploymen
 │  Metric: CIRR                    Metric: Time-to-First-Play    │
 │  ┌──────────────────────┐       ┌──────────────────────┐       │
 │  │ 8 agents per session │       │ 2 agents per session │       │
-│  │ sess-42, sess-99 ... │       │ sess-42, sess-99 ... │       │
+│  │ sess-42-cirr-...     │       │ sess-42-ttfp-...     │       │
 │  └──────────────────────┘       └──────────────────────┘       │
 └────────────────────────────────────────────────────────────────┘
 ```
+
+Two metrics on one session get distinct names because the metric is part of the node name.
 
 ### Roles
 
 | Role | Can do | Cannot do |
 |---|---|---|
-| **Admin** | Deploy/update `timeline-core` to Golem. Manage the cluster, feeders, and Kafka infrastructure. | — |
+| **Admin** | Deploy/update `timeline-core` to Golem, or run `timeline-temporal-worker`. Manage the cluster, feeders, and Kafka infrastructure. | — |
 | **Developer** | Write a metric expression in the DSL. Click "Deploy Metric" to register it. View sub-computation results, session lists, and aggregation data. | Deploy or modify the timeline-core component. |
 
 ### What "Deploy Metric" does
@@ -845,77 +972,65 @@ scores, etc.) uses the same deployed component. There is no per-metric deploymen
 When a developer writes a metric and clicks deploy, the system does **not** deploy a new component.
 Instead:
 
-1. **Registers the metric expression** — stores the DSL text and its parsed `TimeLineOp`
-   plus optional `AggregationConfig` (e.g., `group_by(cdn), count, sum, avg`).
+1. **Registers the metric expression** — `POST /api/metrics` stores the name, DSL text, parsed
+   `TimeLineOp`, and optional `AggregationConfig` (e.g., `group_by(cdn), count, sum, avg`) in
+   the dashboard's in-memory registry.
 
-2. **Derives the leaf routing table** — the system walks the parsed expression to identify which
+2. **Derives the leaf routing table** — the registry walks the parsed expression to identify which
    nodes are leaves and what each leaf needs from the event stream. For the CIRR metric:
    ```sh
    has-existed-4           → needs events containing "playerStateChange"
    has-existed-within-6    → needs events containing "playerStateChange"
    latest-event-to-state-8 → needs events containing "playerStateChange"
    ```
-   This leaf routing table tells the feeder: "for every event in a session, send it to these
-   leaf agents."
+   This leaf routing table tells the feeder which leaves of that metric should see the event.
 
-3. **Feeder picks up the new metric** — the feeder (Kafka consumer) must learn about the new
-   metric's leaf routing table so it can start sending events to the right agents. For every
-   incoming event on a session it:
-   - Invokes `TimelineDriver("{session-id}")` → `initialize_timeline(timeline, aggregation)`
-     (idempotent — see below) to spawn and wire agents on first use, then reuse them.
-   - Sends the event to every leaf agent for that metric:
-     `EventProcessor("{session-id}-has-existed-4").add_event(...)`,
-     `EventProcessor("{session-id}-has-existed-within-6").add_event(...)`,
-     `EventProcessor("{session-id}-latest-event-to-state-8").add_event(...)`.
-   - The push cascade takes care of the rest — each leaf pushes state changes upward
-     through the derived nodes to the root and aggregator.
+3. **Dashboard feeder starts for that metric** — registering a metric starts a Kafka consumer
+   task for it, unless one is already running. For every incoming event on a session that task:
+   - Initializes the session for this metric on first sight. Golem:
+     `TimelineDriver("{session-id}").initialize_timeline(metric, timeline, aggregation)`.
+     Temporal: start workflow `session:{session}:{metric}`.
+   - Routes the event to the leaves that read its columns, named
+     `{session}-{metric}-{suffix}`. Golem calls `add_event` on each matching leaf.
+     Temporal sends one `ingest` update with that leaf list.
+   - The cascade takes care of the rest — each leaf change moves upward through the derived
+     nodes to the root, which reports to the aggregator.
 
-4. **Multiple metrics, same event stream** — the feeder routes each event to the leaf agents
-   of **every** registered metric. If CIRR has 3 leaves and Time-to-First-Play has 1 leaf,
-   each event triggers 4 leaf invocations (3 + 1). Adding a new metric adds more leaf
-   invocations per event but does not require redeploying the component.
+4. **Multiple metrics, same event stream** — each registered metric has its own feeder task.
+   If CIRR has 3 leaves and Time-to-First-Play has 1 leaf, each event is handled once per
+   metric. Adding a new metric starts another consumer and does not require redeploying the
+   component.
 
-### Feeder deployment — open design question
+### Feeder deployment
 
-The timeline project has no knowledge of where feeders run. Feeders are external infrastructure —
-standalone binaries (`kafka-consumer-feeder`) that consume from Kafka and invoke Golem agents.
-The deployment workflow must somehow get the leaf routing table to the feeders.
+The dashboard feeder is the path the demo uses. It lives in the dashboard process, reads the
+in-memory registry, initializes sessions, and routes by metric. `GET /api/metrics` lists
+registered metrics and their routing tables.
 
-**What the feeder currently does:**
+The standalone `kafka-consumer-feeder` binary is a separate Golem helper. It still takes a
+hardcoded `LEAF_AGENTS` list and sends every consumed event to every listed leaf. It has no
+metric registry of its own.
 
-The feeder takes a hardcoded list of leaf agent names (e.g., `sess-1-has-existed-4, sess-1-has-existed-within-6`)
-and sends every consumed event to every listed leaf. It has no concept of metrics, graphs, or
-templates — it's just a static event router.
+`initialize_timeline` returns an `InitializeResult` containing the root agent name and all
+leaf agent names. A feeder can use that result, or rebuild the same names from
+`TimeLineOp::numbered_nodes()` and `AgentName::for_node`.
 
-**The driver returns the leaf agent names:**
-
-`initialize_timeline` returns an `InitializeResult` containing the root agent name and
-all leaf agent names. The feeder can call the driver on every event and get back exactly which
-`EventProcessor` agents to send events to — no graph walking required. First call spawns and
-wires agents; subsequent calls are idempotent and return the same result.
-
-**The hard problem — how does a running feeder learn about a new metric?**
-
-| Approach | Trade-off |
-|---|---|
-| **Feeder polls a config endpoint** | Simple but introduces latency (if polling every 30s, the developer waits 30s). The feeder is a blackbox — no feedback on whether it picked up the metric. |
-| **Push via a config Kafka topic** | The "Deploy Metric" action publishes the graph + leaf table to a dedicated Kafka topic (e.g., `timeline-metrics-config`). The feeder already knows how to consume Kafka — it consumes from both the events topic and the config topic. Instant pickup, and Kafka provides durability + replay. |
-| **New feeder per metric** | Each deploy spins up a new feeder instance. Simple isolation but expensive — more processes, more Kafka consumers. |
-
-The **config Kafka topic** approach is likely the best fit: feeders already consume from Kafka,
-adding a second topic is minimal work, delivery is instant, and Kafka's log provides an audit
-trail of all registered metrics. The feeder consumes from `timeline-metrics-config` on startup
-(replays all registered metrics) and watches for new entries. When a new metric arrives, the
-feeder immediately starts routing events to its leaf agents — no polling delay, no blackbox.
+The dashboard registry is in memory, so a dashboard restart forgets registered metrics until
+they are deployed again. An external feeder outside the dashboard process still needs the
+metric definition and routing table from somewhere; the dashboard does not publish them to
+Kafka.
 
 ### End-to-end example: feeder processing events
 
-A concrete example of the CIRR metric with events arriving from Kafka:
+A concrete example of the CIRR metric with events arriving from Kafka. This is the Golem
+path. On Temporal, initialize starts `session:sess-42:cirr` and each event is an `ingest`
+update on that workflow.
 
 ```text
 Feeder startup:
-  1. Consumes CIRR expression + aggregation config from timeline-metrics-config topic
-  2. Ready to process events
+  1. Developer deploys metric "cirr" on the dashboard
+  2. Dashboard starts a Kafka consumer for cirr, with the CIRR routing table
+  3. Ready to process events
 
 Event stream from Kafka (timeline-events topic):
   event1: {session: "sess-42", time: 100, playerStateChange: "play",  cdn: "akamai"}
@@ -923,36 +1038,39 @@ Event stream from Kafka (timeline-events topic):
   event3: {session: "sess-99", time: 100, playerStateChange: "init",  cdn: "fastly"}
 
 Processing event1 (sess-42):
-  1. Calls: TimelineDriver("sess-42").initialize_timeline(cirr, agg_config)
+  1. First sight of sess-42 for cirr:
+     TimelineDriver("sess-42").initialize_timeline("cirr", cirr, agg_config)
      → Driver spawns 8 agents, wires parent refs
      → Returns InitializeResult:
-         root_agent:  "sess-42-duration-where-1"
-         leaf_agents: ["sess-42-has-existed-4", "sess-42-has-existed-within-6", "sess-42-latest-event-to-state-8"]
-  2. Sends event to each leaf from the result:
-       EventProcessor("sess-42-has-existed-4").add_event(...)
-       EventProcessor("sess-42-has-existed-within-6").add_event(...)
-       EventProcessor("sess-42-latest-event-to-state-8").add_event(...)
+         root_agent:  "sess-42-cirr-duration-where-1"
+         leaf_agents: ["sess-42-cirr-has-existed-4",
+                       "sess-42-cirr-has-existed-within-6",
+                       "sess-42-cirr-latest-event-to-state-8"]
+  2. Sends event to the leaves that read playerStateChange:
+       EventProcessor("sess-42-cirr-has-existed-4").add_event(...)
+       EventProcessor("sess-42-cirr-has-existed-within-6").add_event(...)
+       EventProcessor("sess-42-cirr-latest-event-to-state-8").add_event(...)
 
 Processing event2 (sess-42 again):
-  1. Calls: TimelineDriver("sess-42").initialize_timeline(cirr, agg_config)
-     → Driver is durable — agents already exist, idempotent, no re-wiring
-     → Returns the same InitializeResult
+  1. Session already initialized in this feeder task
   2. Sends event to the 3 leaves
 
 Processing event3 (sess-99):
-  1. Calls: TimelineDriver("sess-99").initialize_timeline(...)
-     → New session — spawns 8 fresh agents
-     → Returns InitializeResult for sess-99's agents
-  2. Sends event to sess-99's leaves
+  1. New session — initialize_timeline("cirr", ...)
+     → Spawns 8 fresh agents named sess-99-cirr-...
+  2. Sends event to sess-99's matching leaves
 ```
 
-### Idempotency — `initialize_timeline` is safe to call repeatedly
+### Idempotency — initialize is safe to call repeatedly
 
-The feeder can call `initialize_timeline` on every event. No in-memory session tracking is required:
-the driver is a durable Golem worker — first call spawns agents; subsequent calls are idempotent and
-return the same `InitializeResult` (leaf agent names included). Calling it again overwrites
-`operation`, `children`, and `parent` with the same values; the accumulated `StateDynamicsTimeLine`
-state is untouched (`initialize_leaf` / `initialize_derived` do not clear it).
+On Golem the driver is a durable worker. The first `initialize_timeline` call spawns and
+wires agents. A later call with the same operation keeps the accumulated state
+(`initialize_leaf` / `initialize_derived` keep state when the operation is unchanged) and
+returns the same `InitializeResult`.
+
+The dashboard feeder remembers sessions it has already initialized in that task and skips
+the initialize call on later events. Temporal start uses `UseExisting`, so a second start of
+`session:{session}:{metric}` attaches to the running workflow.
 
 ### Session discovery
 
@@ -963,44 +1081,55 @@ debug, or finds it from application logs / the event stream.
 
 ### Metric-level compute reuse
 
-If two developers register the **same metric expression** (identical DSL text and aggregation config),
-they share the same computation. The system recognizes the duplicate and points both developers
-at the same set of agents. No new agents are spawned — both developers see the same sub-computation
+If two developers register the **same metric expression** (identical DSL text after whitespace
+normalization), the registry returns the existing metric. They share the same computation.
+No new agents or workflows are created — both developers see the same sub-computation
 results, the same sessions, and the same aggregation data.
 
-This is metric-level reuse: identical expression = shared agents. Sub-expression reuse across
+This is metric-level reuse: identical expression = shared graph. Sub-expression reuse across
 different metrics (e.g., CIRR and Time-to-First-Play sharing a `has_existed(play)` subtree) is
 a [future design goal](#future-design-compute-reuse-across-workflows) documented below.
 
 ### Agent naming
 
-The `TimelineDriver` names inner agents using pre-order depth-first numbering:
-`{session-id}-{operation}-{counter}`. Each node is a separate Golem agent with its own agent type.
-The developer sees a **template** of all agents their metric will create per session, with
-`{session-id}` as a placeholder. They pick a real session ID from the list of sessions the
-platform has seen to inspect or query.
+Names come from `TimeLineOp::numbered_nodes()` (pre-order depth-first, root = 1) and
+`AgentName::for_node` / `AgentName::for_aggregator`:
 
-For the CIRR metric, the full agent template is:
+- Node: `{session}-{metric}-{operation}-{n}`, e.g. `sess-42-cirr-duration-where-1`
+- Aggregator: `aggregator-{metric}-{column}-{value}`, e.g. `aggregator-cirr-cdn-akamai`
+- Driver: `TimelineDriver` named by session id, e.g. `sess-42`
 
-| Golem agent ID | Agent name | Operation | Description |
+The number is the node's position in the tree. Two metrics on one session therefore do not
+share nodes.
+
+On Golem each node name is a durable agent. On Temporal those strings are keys inside
+workflow `session:{session}:{metric}`. Only the aggregator name is a Temporal workflow id.
+
+The developer sees a **template** of all nodes their metric will create per session, with
+`{session-id}` as a placeholder. They pick a real session ID to inspect or query.
+
+For the CIRR metric named `cirr`, the full template is:
+
+| Name | Golem agent | Operation | Description |
 |---|---|---|---|
-| `TimelineDriver("{session-id}")` | `{session-id}` | — | Orchestrator (runs once to spawn and wire all agents) |
-| `TimelineProcessor("{session-id}-duration-where-1")` | `{session-id}-duration-where-1` | duration-where | Root: cumulative CIRR rebuffering seconds |
-| `TimelineProcessor("{session-id}-and-2")` | `{session-id}-and-2` | and | All 3 conditions combined |
-| `TimelineProcessor("{session-id}-and-3")` | `{session-id}-and-3` | and | has-existed ∧ ¬has-existed-within |
-| `EventProcessor("{session-id}-has-existed-4")` | `{session-id}-has-existed-4` | tl-has-existed | Leaf: has play ever occurred? |
-| `TimelineProcessor("{session-id}-not-5")` | `{session-id}-not-5` | not | ¬has-existed-within(seek, 5) |
-| `EventProcessor("{session-id}-has-existed-within-6")` | `{session-id}-has-existed-within-6` | tl-has-existed-within | Leaf: was there a recent seek? |
-| `TimelineProcessor("{session-id}-equal-to-7")` | `{session-id}-equal-to-7` | equal-to("buffer") | Is current state "buffer"? |
-| `EventProcessor("{session-id}-latest-event-to-state-8")` | `{session-id}-latest-event-to-state-8` | latest-event-to-state | Leaf: latest playerStateChange |
-| `Aggregator("aggregator-cdn-{value}")` | `aggregator-cdn-{value}` | aggregator | Shared across sessions per CDN value |
+| `{session-id}` | `TimelineDriver("{session-id}")` | — | Orchestrator (spawns and wires the metric's agents) |
+| `{session-id}-cirr-duration-where-1` | `TimelineProcessor(...)` | duration-where | Root: cumulative CIRR rebuffering seconds |
+| `{session-id}-cirr-and-2` | `TimelineProcessor(...)` | and | All 3 conditions combined |
+| `{session-id}-cirr-and-3` | `TimelineProcessor(...)` | and | has-existed ∧ ¬has-existed-within |
+| `{session-id}-cirr-has-existed-4` | `EventProcessor(...)` | tl-has-existed | Leaf: has play ever occurred? |
+| `{session-id}-cirr-not-5` | `TimelineProcessor(...)` | not | ¬has-existed-within(seek, 5) |
+| `{session-id}-cirr-has-existed-within-6` | `EventProcessor(...)` | tl-has-existed-within | Leaf: was there a recent seek? |
+| `{session-id}-cirr-equal-to-7` | `TimelineProcessor(...)` | equal-to("buffer") | Is current state "buffer"? |
+| `{session-id}-cirr-latest-event-to-state-8` | `EventProcessor(...)` | latest-event-to-state | Leaf: latest playerStateChange |
+| `aggregator-cirr-cdn-{value}` | `Aggregator(...)` | aggregator | Shared across sessions per CDN value |
 
-For session `sess-42` on CDN `akamai`, the actual agents are:
-`TimelineDriver("sess-42")`, `TimelineProcessor("sess-42-duration-where-1")`, ...,
-`EventProcessor("sess-42-has-existed-4")`, ..., `Aggregator("aggregator-cdn-akamai")`.
+For session `sess-42` on CDN `akamai`, the actual names are:
+`TimelineDriver("sess-42")`, `sess-42-cirr-duration-where-1`, ...,
+`sess-42-cirr-has-existed-4`, ..., `aggregator-cirr-cdn-akamai`.
+On Temporal the session workflow id is `session:sess-42:cirr`.
 
 The developer doesn't need to construct these names manually. The dashboard shows:
-- The **agent template** for their metric (the full table above with business descriptions)
+- The **node template** for their metric (the full table above with business descriptions)
 - **Sub-computation results** for any session ID the developer looks up (Computation Progress)
 - **Aggregation results** across sessions (Live Dashboard)
 
@@ -1015,7 +1144,8 @@ The developer doesn't need to construct these names manually. The dashboard show
    ```
 
 2. Clicks **Deploy Metric**. The system registers it, names it (e.g., `buffering-duration`),
-   and shows the agent template:
+   and shows the node template. Full names for session `sess-42` are
+   `sess-42-buffering-duration-duration-where-1` and the rest:
    ```js
    duration-where-1        → How long has the condition been true?
    and-2                   → Are both sub-conditions true?
@@ -1087,12 +1217,12 @@ Three structural limitations prevent compute reuse in the current implementation
 
 **1. `ParentRef` is singular**
 
-Each agent has at most one parent:
+Each node has at most one parent:
 
 ```rust
 pub struct ParentRef {
-    pub agent_name: String,
-    pub child_index: u32,
+    pub agent_name: AgentName,
+    pub slot: ChildSlot,
 }
 ```
 
@@ -1101,20 +1231,21 @@ Sharing requires fan-out to multiple parents.
 
 **2. Agent naming is positional, not content-addressed**
 
-The `TimelineDriver` names agents by traversal order:
+Names come from traversal order and include the metric:
 
 ```rust
-let agent_name = format!("{}-{}-{}", self.name, operation, counter);
+AgentName::for_node(session, metric, node)
+// "{session}-{metric}-{operation}-{n}"
 ```
 
-Two workflows traversing the same sub-expression `Y` produce different names
-(`sess-1-has-existed-4` vs `sess-1-has-existed-7`). There is no way to detect that they
-compute the same thing.
+Two metrics traversing the same sub-expression `Y` produce different names
+(`sess-1-cirr-has-existed-4` vs `sess-1-ttfp-has-existed-1`). There is no way to detect
+that they compute the same thing.
 
-**3. The driver always re-initializes**
+**3. Each node keeps a single parent**
 
-Calling `initialize_leaf` on an existing agent overwrites its operation and parent ref.
-There is no "add another parent" operation.
+`set_parent` stores one `ParentRef`. There is no "add another parent" operation.
+Re-initializing with the same operation keeps the node's accumulated state.
 
 ### What the fix looks like
 
@@ -1126,14 +1257,14 @@ There is no "add another parent" operation.
           └──────────────────┘                └──────────────────┘
 
           ┌──────────────────┐                ┌──────────────────┐
-          │  "{sid}-node-{N}"│                │  content-addressed│
-          │  (positional)    │                │  naming (hash of  │
-          └──────────────────┘                │  operation + cols)│
-                                              └──────────────────┘
+          │ "{sid}-{metric}- │                │  content-addressed│
+          │  {op}-{n}"       │                │  naming (hash of  │
+          │  (positional)    │                │  operation + cols)│
+          └──────────────────┘                └──────────────────┘
 
           ┌──────────────────┐                ┌──────────────────┐
-          │  initialize_leaf │                │  add_parent_ref  │
-          │  (overwrite)     │                │  (append)        │
+          │  set_parent      │                │  add_parent_ref  │
+          │  (one ParentRef) │                │  (append)        │
           └──────────────────┘                └──────────────────┘
 ```
 
@@ -1142,7 +1273,7 @@ There is no "add another parent" operation.
 Name agents by what they compute, not where they appear in the tree:
 
 ```rust
-// Instead of: "{sid}-has-existed-4"
+// Instead of: "{sid}-{metric}-has-existed-4"
 // Use:        "{sid}-leaf-{hash(TlHasExisted, playerStateChange, play)}"
 fn agent_name(session_id: &str, op: &TimeLineOp) -> String {
     let hash = hash_operation(op);  // deterministic hash of the subtree
@@ -1169,7 +1300,12 @@ pub parents: Vec<ParentRef>,
 async fn notify_parents(parents: &[ParentRef], time: u64, value: EventValue) {
     for parent in parents {
         let mut client = TimelineProcessorClient::get(parent.agent_name.clone());
-        client.on_child_state_changed(parent.child_index, time, value.clone()).await;
+        client.on_child_state_changed(ChildStateChange {
+            slot: parent.slot,
+            time,
+            value: value.clone(),
+            group_by_value: None,
+        }).await;
     }
 }
 ```
@@ -1205,4 +1341,4 @@ if agent_exists(&agent_name) {
 | Agents per session (3 workflows, 2 shared subtrees) | 24 | 16 |
 | Total agents at 10M sessions | 240M | 160M |
 | Events processed per input event | 3× (duplicated leaves) | 1× |
-| Aggregator delta calls | Same | Same |
+| Aggregator report calls | Same | Same |

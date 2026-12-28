@@ -42,7 +42,7 @@ cargo make test          # integration (local Golem + Kafka)
 | Windows + group-by aggregates | Predicates over **history and current state**, composed with `&&` / `\|\|` / `!` |
 | Accurate counts over long windows | **Duration** — how long a condition has held, including right now |
 | Opaque job graphs | Every sub-expression is queryable (why is CIRR 3s? because seek expired and state is `buffer`) |
-| Always-on executors | Idle sessions **suspend to storage**. Memory is for events in flight, not every open session |
+| Always-on executors | Idle sessions cost **storage**. On Golem, memory is for events in flight. On Temporal, an idle session stays an open workflow |
 
 It sits next to Kafka / Pulsar and your existing engine. It does not replace window aggregates. It computes the temporal conditions those aggregates cannot express cleanly.
 
@@ -89,13 +89,13 @@ duration_in_cur_state(latest_event_to_state(status) == "idle")
   | aggregate(group_by(region), count, avg, max)
 ```
 
-Deploy the text. The system materializes one agent per node, per session, plus one aggregator per group (e.g. CDN). Same event stream, many metrics; identical DSL is shared, not recomputed.
+Deploy the text. On Golem the system materializes one agent per node, per session and metric, plus one aggregator per group (e.g. CDN). On Temporal the same graph is one workflow per session and metric. Same event stream, many metrics; identical DSL is shared.
 
 ![Deploy a metric](images/deploy.png)
 
 ## How a query becomes a graph
 
-CIRR is eight workers. Leaves ingest events. Derived nodes recompute only when a child changes. The root reports a value that can still be *rising* (still buffering) so a later query includes time so far.
+CIRR is eight nodes. Leaves ingest events. Derived nodes recompute only when a child changes. The root reports a value that can still be *rising* (still buffering) so a later query includes time so far. On Golem each node is a durable worker. On Temporal the eight nodes live in one session workflow.
 
 ```
 duration-where          how long the condition has been true
@@ -108,7 +108,7 @@ duration-where          how long the condition has been true
 
 ![Computation graph](images/graph.png)
 
-Point-in-time lookup on any node is local. The push already happened.
+On Golem, point-in-time lookup on any node is local. The push already happened. On Temporal the same read is a workflow query that replays the session history, then looks up time *t*.
 
 ![Computation streaming](images/progress.png)
 
@@ -116,7 +116,7 @@ Point-in-time lookup on any node is local. The push already happened.
 
 ## Scale, briefly
 
-A session with no events costs **storage, not RAM**. Golem wakes only the path that an event touches (~5 workers for CIRR, milliseconds each) and suspends them again. Ten million concurrent sessions is tens of millions of agents on disk and tens of thousands in memory.
+A session with no events costs **storage**. On Golem, idle agents suspend, and an event wakes only the path it touches (~5 workers for CIRR, milliseconds each). Ten million concurrent sessions is tens of millions of agents on disk and tens of thousands in memory. On Temporal each session and metric is one open workflow; ingest and query currently replay that session's event list.
 
 That is the same “always on, bursty, must be correct” regime those engines target — except the unit of work is a **composable temporal expression**, not a sliding-window profile.
 
@@ -143,7 +143,7 @@ players / cards / devices  →  Kafka / Pulsar  →  feeder  →  Golem or Tempo
                                                          leaf → derived → root → aggregator
 ```
 
-The feeder is a normal consumer. On each event it initializes the session (idempotent) and fans the event out to the leaves that read its columns. The WASM component is deployed once; a new metric is a registry entry, not a new binary.
+The feeder is a normal consumer. On the first event for a session and metric it initializes that session, then fans the event out to the leaves that read its columns. The WASM component is deployed once; a new metric is a registry entry.
 
 The same graph runs on either durable backend. Set `TIMELINE_BACKEND` for the dashboard:
 
